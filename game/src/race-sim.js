@@ -22,7 +22,7 @@ export class Car {
     this.bank = new BoostBank();
     this.tyres = new Tyres(driver.compound);
     this.damage = new DamageLedger();
-    this.coneTime = 0;
+    this.coneTime = 0;        // seconds in the current cone stint
     this.coneAhead = null;
     this.burning = false;
     this.contactCd = 0;
@@ -40,13 +40,14 @@ export class Race {
     this.brains = this.cars.map((c, i) =>
       i === 2 ? new VexBrain() : new FieldBrain(c.driver, makeRng(seed * 31 + i * 7 + 3)));
     this.vex = this.brains[2];
-    this.events = [];
+    this.events = []; // { t, text } — race log the receipt and boards can quote
+    // Grid: two columns behind the line.
     this.cars.forEach((c, i) => {
       const row = Math.floor(i / 2);
       c.s = track.length - 14 - row * 11;
       c.d = (i % 2 === 0 ? -3.1 : 3.1);
       c.v = 0;
-      c.progress = c.s - track.length;
+      c.progress = c.s - track.length; // lap 0 progress so the first crossing counts cleanly
     });
     this.player = this.cars[PLAYER_INDEX];
     this.started = false;
@@ -54,6 +55,7 @@ export class Race {
 
   log(text) { this.events.push({ t: this.time, text }); }
 
+  // input: { throttle, brake, steer (-1..1), burn } for the player.
   step(dt, input) {
     const track = this.track;
     this.time += dt;
@@ -63,6 +65,7 @@ export class Race {
       if (car.finished) continue;
       const brain = this.brains[car.idx];
       const pt = pointAt(track, car.s);
+      // Who is directly ahead of me (for draft + brain context)?
       let aheadCar = null, aheadGap = Infinity;
       for (const o of field) {
         if (o === car) continue;
@@ -71,13 +74,15 @@ export class Race {
       }
       const draft = aheadCar ? draftState(track, car, aheadCar) : null;
 
+      // --- decisions ---
       let throttle = 1, brake = 0, steerTarget = null, wantBurn = false;
       if (car.isPlayer) {
         throttle = input.throttle; brake = input.brake;
         wantBurn = !!input.burn;
-        steerTarget = null;
+        steerTarget = null; // player steers directly below
         car.brakeLight = brake > 0;
       } else if (car.idx === 2) {
+        // Vex: find the car tailing him.
         let tail = null;
         for (const o of field) {
           if (o === car) continue;
@@ -87,7 +92,8 @@ export class Race {
         const tailDraft = tail ? draftState(track, tail, car) : null;
         const ctl = this.vex.update(dt, track, car, tail, !!tailDraft);
         brake = ctl.brake;
-        steerTarget = ctl.defendOffset;
+        steerTarget = ctl.defendOffset; // null = take the racing line
+        // Vex burns his bank to stretch a lead on the straight.
         wantBurn = aheadGap > 30 && car.bank.balance > 20;
         car._vexCtl = ctl;
         car.brakeLight = ctl.brake > 0;
@@ -97,6 +103,7 @@ export class Race {
         wantBurn = ctl.burn;
       }
 
+      // --- draft earning ---
       if (draft) {
         car.coneTime += dt;
         car.coneAhead = aheadCar;
@@ -106,6 +113,7 @@ export class Race {
         car.coneAhead = null;
       }
 
+      // --- boost burn ---
       car.burning = false;
       if (wantBurn && car.bank.balance > 0.2) {
         const spend = Math.min(car.bank.balance, BOOST_BURN_RATE * dt);
@@ -113,10 +121,12 @@ export class Race {
         car.burning = spend > 0;
         if (car.isPlayer) car.burnAccum = (car.burnAccum || 0) + spend;
       } else if (car.isPlayer && car.burnAccum > 0.5) {
+        // Flush the player's burn into the bank ledger so the receipt can price it.
         car.bank.entries.push({ label: 'BOOST BURN (overtake/defence)', amount: -car.burnAccum });
         car.burnAccum = 0;
       }
 
+      // --- longitudinal physics ---
       const dmgTopLoss = car.damage.topSpeedLossKmh() / 3.6;
       let topSpeed = car.driver.pace - dmgTopLoss + (draft ? draft.towBonus : 0) + (car.burning ? BOOST_TOP_BONUS : 0);
       const cornerV = pt.vmax * car.tyres.grip() * (car.isPlayer ? 1 : 0.985 + (car.idx % 3) * 0.008);
@@ -126,9 +136,10 @@ export class Race {
         const accel = throttle > 0 ? 7.2 : 0;
         const brakeDecel = brake > 0 ? 13.5 : 0;
         car.v += (accel - brakeDecel) * dt;
-        car.v -= car.v * 0.011 * dt * 60 * 0.016;
+        car.v -= car.v * 0.011 * dt * 60 * 0.016; // rolling drag
         if (car.burning) car.v += 3.4 * dt;
         car.v = Math.max(0, Math.min(car.v, topSpeed + 2));
+        // Off-line / over-speed scrub: past the corner limit costs speed and tyre.
         if (car.v > cornerV + 2.5) {
           car.v -= (car.v - cornerV) * 1.7 * dt;
           car.tyres.tick(dt, { distM: car.v * dt, loadK: Math.abs(pt.curve), overV: car.v - cornerV, inCone: !!draft });
@@ -143,13 +154,15 @@ export class Race {
         car.tyres.tick(dt, { distM: car.v * dt, loadK: Math.abs(pt.curve), overV: 0, inCone: !!draft });
       }
 
+      // --- lateral ---
       if (car.isPlayer) {
         car.d += input.steer * (9.5 - Math.min(4, car.v * 0.05)) * dt * 3.2;
         car.d = Math.max(-track.width / 2 - 3.5, Math.min(track.width / 2 + 3.5, car.d));
-        if (Math.abs(car.d) > track.width / 2 + 1.2 && car.v > cornerV) car.v -= 6 * dt;
+        if (Math.abs(car.d) > track.width / 2 + 1.2 && car.v > cornerV) car.v -= 6 * dt; // grass drag
       } else {
         let target = steerTarget;
         if (target === null || target === undefined) {
+          // Vex cruising: racing line.
           target = this._lineOffset(car.s);
         }
         const dd = target - car.d;
@@ -157,6 +170,7 @@ export class Race {
         car.d = Math.max(-track.width / 2 + 1.4, Math.min(track.width / 2 - 1.4, car.d));
       }
 
+      // --- advance ---
       const prevS = car.s;
       car.s += car.v * dt;
       if (car.s >= track.length) {
@@ -169,7 +183,10 @@ export class Race {
     }
 
     this._contacts(dt);
+    // The brake-check telegraph: while ARMED, Vex's brake lights flash so the
+    // warning is visible on the car, not just in the HUD text.
     if (this.vex.state === 'ARMED') field[2].brakeLight = Math.floor(this.time * 6) % 2 === 0;
+    // Pass detection: anyone who was behind Vex and is now ahead has made him retaliate.
     const order = [...field].sort((a, b) => b.progress - a.progress);
     if (this._prevOrder) {
       const vexRank = order.indexOf(field[2]);
@@ -181,6 +198,7 @@ export class Race {
   }
 
   _lineOffset(s) {
+    // Local import-free copy of the racing-line heuristic (kept in sync with rival-field).
     const a2 = pointAt(this.track, s + 46);
     if (Math.abs(a2.curve) < 0.004) return 0;
     const side = a2.curve > 0 ? -1 : 1;
@@ -204,6 +222,7 @@ export class Race {
         rear.contactCd = 1.2; front.contactCd = 1.2;
         const impact = Math.max(0, rear.v - front.v);
         rear.v = Math.min(rear.v, front.v - 0.5);
+        // Itemised damage: the rear car pays with its front wing; both scrub tyres.
         rear.damage.add('WING', 6 + impact * 1.6, `CONTACT with ${front.driver.short}`);
         rear.tyres.scrub(3.5, rear.damage, `CONTACT with ${front.driver.short}`);
         front.tyres.scrub(2.0, front.damage, `CLIPPED by ${rear.driver.short}`);
